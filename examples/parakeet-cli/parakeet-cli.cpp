@@ -17,6 +17,7 @@ struct parakeet_params {
 
     bool print_segments = false;
     bool output_txt     = false;
+    bool output_vtt     = false;
     bool no_prints      = false;
 
     std::string model       = "models/ggml-parakeet-tdt-0.6b-v3.bin";
@@ -61,6 +62,7 @@ static bool parakeet_params_parse(int argc, char ** argv, parakeet_params & para
         else if (arg == "-dev"  || arg == "--device")          { params.gpu_device        = std::stoi(ARGV_NEXT); }
         else if (arg == "-ps"   || arg == "--print-segments")  { params.print_segments    = true; }
         else if (arg == "-otxt" || arg == "--output-txt")      { params.output_txt        = true; }
+        else if (arg == "-ovtt" || arg == "--output-vtt")      { params.output_vtt        = true; }
         else if (arg == "-of"   || arg == "--output-file")     { params.output_file       = ARGV_NEXT; }
         else if (arg == "-np"   || arg == "--no-prints")       { params.no_prints         = true; }
         else {
@@ -87,6 +89,7 @@ static void parakeet_print_usage(int /*argc*/, char ** argv, const parakeet_para
     fprintf(stderr, "  -dev N, --device N          [%-7d] GPU device to use\n",                           params.gpu_device);
     fprintf(stderr, "  -ps,    --print-segments    [%-7s] print segment information\n",                   params.print_segments ? "true" : "false");
     fprintf(stderr, "  -otxt,  --output-txt        [%-7s] output result in a text file\n",                params.output_txt ? "true" : "false");
+    fprintf(stderr, "  -ovtt,  --output-vtt        [%-7s] output result in a vtt file\n",                 params.output_vtt ? "true" : "false");
     fprintf(stderr, "  -of,    --output-file FILE  [%-7s] output file path (without file extension)\n",   "");
     fprintf(stderr, "  -np,    --no-prints         [%-7s] do not print anything other than the results\n", params.no_prints ? "true" : "false");
     fprintf(stderr, "\n");
@@ -105,6 +108,120 @@ void token_callback(parakeet_context * ctx, parakeet_state * state, const parake
 }
 
 static void cb_log_disable(enum ggml_log_level , const char * , void * ) { }
+
+struct parakeet_vtt_word {
+    std::string text;
+    int64_t t0 = 0;
+    int64_t t1 = 0;
+    bool has_time = false;
+};
+
+struct parakeet_vtt_cue {
+    std::string text;
+    int64_t t0 = 0;
+    int64_t t1 = 0;
+    bool has_time = false;
+};
+
+static std::string trim_whitespace(const std::string & text) {
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return "";
+    }
+
+    const size_t last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+static bool is_sentence_end(const char * text) {
+    size_t length = std::strlen(text);
+    while (length > 0 && std::strchr(" \t\r\n\"')]} ", text[length - 1]) != nullptr) {
+        --length;
+    }
+
+    return length > 0 && std::strchr(".?!", text[length - 1]) != nullptr;
+}
+
+static void finish_vtt_cue(std::vector<parakeet_vtt_cue> & cues, parakeet_vtt_cue & cue) {
+    cue.text = trim_whitespace(cue.text);
+    if (cue.has_time && !cue.text.empty()) {
+        cues.push_back(cue);
+    }
+    cue = {};
+}
+
+static void add_vtt_word(std::vector<parakeet_vtt_cue> & cues, parakeet_vtt_cue & cue, const parakeet_vtt_word & word) {
+    static const int64_t cue_duration_max = 30 * 100;
+
+    if (word.text.empty()) {
+        return;
+    }
+
+    if (!word.has_time) {
+        if (cue.has_time) {
+            cue.text += word.text;
+        }
+        return;
+    }
+
+    if (cue.has_time && word.t1 - cue.t0 > cue_duration_max) {
+        finish_vtt_cue(cues, cue);
+    }
+
+    if (!cue.has_time) {
+        cue.t0 = word.t0;
+        cue.has_time = true;
+    }
+
+    cue.text += word.text;
+    cue.t1 = word.t1;
+
+    if (is_sentence_end(word.text.c_str())) {
+        finish_vtt_cue(cues, cue);
+    }
+}
+
+static void output_vtt(parakeet_context * ctx, std::ofstream & fout) {
+    std::vector<parakeet_vtt_cue> cues;
+    parakeet_vtt_cue cue;
+    parakeet_vtt_word word;
+    bool is_first = true;
+
+    const int n_segments = parakeet_full_n_segments(ctx);
+    for (int i = 0; i < n_segments; ++i) {
+        const int n_tokens = parakeet_full_n_tokens(ctx, i);
+        for (int j = 0; j < n_tokens; ++j) {
+            const parakeet_token_data token_data = parakeet_full_get_token_data(ctx, i, j);
+            const char * token_str = parakeet_token_to_str(ctx, token_data.id);
+            char text_buf[256];
+            parakeet_token_to_text(token_str, is_first, text_buf, sizeof(text_buf));
+            is_first = false;
+
+            if (token_data.is_word_start && !word.text.empty()) {
+                add_vtt_word(cues, cue, word);
+                word = {};
+            }
+
+            word.text += text_buf;
+            if (token_data.t1 > token_data.t0) {
+                if (!word.has_time) {
+                    word.t0 = token_data.t0;
+                    word.has_time = true;
+                }
+                word.t1 = token_data.t1;
+            }
+        }
+    }
+
+    add_vtt_word(cues, cue, word);
+    finish_vtt_cue(cues, cue);
+
+    fout << "WEBVTT\n\n";
+    for (size_t i = 0; i < cues.size(); ++i) {
+        fout << to_timestamp(cues[i].t0) << " --> " << to_timestamp(cues[i].t1) << "\n";
+        fout << cues[i].text << "\n\n";
+    }
+}
 
 int main(int argc, char ** argv) {
     ggml_backend_load_all();
@@ -190,6 +307,21 @@ int main(int argc, char ** argv) {
                     const char * text = parakeet_full_get_segment_text(pctx, i);
                     fout << text << "\n";
                 }
+                fout.close();
+                if (!params.no_prints) {
+                    fprintf(stderr, "Output written to: %s\n", fname_out.c_str());
+                }
+            } else {
+                fprintf(stderr, "error: failed to open '%s' for writing\n", fname_out.c_str());
+            }
+        }
+
+        if (params.output_vtt) {
+            const std::string fname_out = (!params.output_file.empty() ? params.output_file : fname) + ".vtt";
+
+            std::ofstream fout(fname_out);
+            if (fout.is_open()) {
+                output_vtt(pctx, fout);
                 fout.close();
                 if (!params.no_prints) {
                     fprintf(stderr, "Output written to: %s\n", fname_out.c_str());

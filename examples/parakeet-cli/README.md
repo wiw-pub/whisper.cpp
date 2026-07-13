@@ -28,6 +28,10 @@ options:
   -ng,    --no-gpu            [false  ] disable GPU
   -dev N, --device N          [0      ] GPU device to use
   -ps,    --print-segments    [false  ] print segment information
+  -otxt,  --output-txt        [false  ] output result in a text file
+  -ovtt,  --output-vtt        [false  ] output result in a vtt file
+  -of,    --output-file FILE  [       ] output file path (without file extension)
+  -np,    --no-prints         [false  ] do not print anything other than the results
 ```
 
 ### Example
@@ -89,6 +93,15 @@ Tokens [38]:
   [36] id= 7893 frame=130 dur_idx= 2 dur_val= 2 p=1.0000 plog=-14.1441 t0=1040 t1=1056 word_start=false "y"
   [37] id= 7883 frame=132 dur_idx= 4 dur_val= 4 p=0.9567 plog=-11.5227 t0=1056 t1=1056 word_start=false "."
 ```
+
+To write WebVTT subtitles:
+```console
+$ ./build/bin/parakeet-cli -m models/ggml-parakeet-tdt-0.6b-v3-f16.bin -f samples/jfk.wav --output-vtt --output-file jfk
+```
+
+This writes `jfk.vtt`. WebVTT cues use token timestamps, prefer sentence-ending
+punctuation as boundaries, and split at a word boundary when a cue would exceed
+approximately 30 seconds.
 
 ### Model conversion
 Clone the original model from Hugging Face:
