@@ -2024,7 +2024,9 @@ static bool parakeet_encode_internal(
         const int n_k = attn_mask->ne[0];
 
         const int32_t subsampl_factor = pctx.model.hparams.subsampling_factor;
-        const int n_tokens_real = (pstate.mel.n_len_org + subsampl_factor - 1) / subsampl_factor;
+        const int n_ctx = pstate.n_audio_ctx > 0 ? pstate.n_audio_ctx : pctx.model.hparams.n_audio_ctx;
+        const int n_mel_real = std::min(n_ctx, std::max(0, pstate.mel.n_len_org - mel_offset));
+        const int n_tokens_real = (n_mel_real + subsampl_factor - 1) / subsampl_factor;
 
         std::vector<float> mask_data(n_q * n_k);
         const float mask_value = -1e30f;
@@ -2470,6 +2472,7 @@ static parakeet_token_data create_token_data(
                           int   duration_idx,
                           int   duration_value,
                           int   frame_index,
+                          int   mel_offset,
                         float   token_logit,
                           int   n_vocab_logits) {
 
@@ -2489,11 +2492,11 @@ static parakeet_token_data create_token_data(
     token_data.id = token_id;
     token_data.duration_idx = duration_idx;
     token_data.duration_value = duration_value;
-    token_data.frame_index = frame_index;
+    token_data.frame_index = frame_index + mel_offset / pctx.model.hparams.subsampling_factor;
     token_data.p = expf(token_logit - log_z);
     token_data.plog = token_logit - log_z;
-    token_data.t0 = frame_index * pctx.model.hparams.subsampling_factor;
-    token_data.t1 = (frame_index + duration_value) * pctx.model.hparams.subsampling_factor;
+    token_data.t0 = mel_offset + frame_index * pctx.model.hparams.subsampling_factor;
+    token_data.t1 = mel_offset + (frame_index + duration_value) * pctx.model.hparams.subsampling_factor;
     token_data.is_word_start = is_word_start_token(pctx.vocab, token_id);
 
     return token_data;
@@ -2504,6 +2507,8 @@ static bool parakeet_decode(
                 parakeet_state & pstate,
                 parakeet_batch & batch,
                      const int   n_threads,
+                     const int   mel_offset,
+                    const bool   initialize_prediction,
     const parakeet_full_params * params = nullptr) {
     const auto & hparams       = pctx.model.hparams;
     const auto & tdt_durations = pctx.model.tdt_durations;
@@ -2529,13 +2534,14 @@ static bool parakeet_decode(
     batch.logits[0] = 1;
     batch.i_time[0] = 0;
 
-    // run the prediction network for the initial blank token. This will
-    // initialize the LSTM state and produce an initial hidden state that can
-    // be used in the joint network below.
-    if (!parakeet_predict(pctx, pstate, batch, n_threads,
-            params ? params->abort_callback           : nullptr,
-            params ? params->abort_callback_user_data : nullptr)) {
-        return false;
+    if (initialize_prediction) {
+        // Initialize the prediction network once. Later chunks continue from
+        // the final prediction and LSTM state of the preceding chunk.
+        if (!parakeet_predict(pctx, pstate, batch, n_threads,
+                params ? params->abort_callback           : nullptr,
+                params ? params->abort_callback_user_data : nullptr)) {
+            return false;
+        }
     }
 
     // process all time frames of the encoder output
@@ -2601,7 +2607,7 @@ static bool parakeet_decode(
         pstate.n_sample++;
 
         parakeet_token_data token_data = create_token_data(
-            pctx, pstate, best_token, best_duration_idx, duration, t,
+            pctx, pstate, best_token, best_duration_idx, duration, t, mel_offset,
             max_logit, n_vocab_logits);
 
         pstate.decoded_token_data.push_back(token_data);
@@ -3567,12 +3573,77 @@ static void parakeet_reset_state(struct parakeet_state * state) {
 
 }
 
-// Encode and decode the mel spectrogram already in state, without recomputing it.
-static int parakeet_chunk_with_state(
-      struct parakeet_context   * ctx,
-        struct parakeet_state   * state,
-    struct parakeet_full_params   params) {
-    return parakeet_chunk(ctx, state, params, nullptr, 0);
+static int parakeet_process_chunk(
+        struct parakeet_context * ctx,
+          struct parakeet_state * state,
+      struct parakeet_full_params params,
+                              int mel_offset,
+                              int n_audio_ctx,
+                             bool initialize_prediction,
+                             bool invoke_encoder_callback) {
+    state->n_audio_ctx = n_audio_ctx;
+
+    if (!parakeet_ensure_encode_sched(*ctx, *state, n_audio_ctx)) {
+        PARAKEET_LOG_ERROR("%s: failed to allocate encoder graph for %d mel frames\n",
+                __func__, n_audio_ctx);
+        return -6;
+    }
+
+    if (invoke_encoder_callback && params.encoder_begin_callback &&
+            !params.encoder_begin_callback(ctx, state, params.encoder_begin_callback_user_data)) {
+        PARAKEET_LOG_ERROR("%s: encoder_begin_callback returned false - aborting\n", __func__);
+        return -6;
+    }
+
+    if (!parakeet_encode_internal(*ctx, *state, mel_offset, params.n_threads,
+                                  params.abort_callback, params.abort_callback_user_data)) {
+        PARAKEET_LOG_ERROR("%s: failed to encode\n", __func__);
+        return -6;
+    }
+
+    const size_t tokens_before = state->decoded_tokens.size();
+
+    if (!parakeet_decode(*ctx, *state, state->batch, params.n_threads, mel_offset,
+                         initialize_prediction, &params)) {
+        PARAKEET_LOG_ERROR("%s: failed to decode\n", __func__);
+        return -7;
+    }
+
+    const size_t tokens_after = state->decoded_tokens.size();
+    if (tokens_after == tokens_before) {
+        return 0;
+    }
+
+    std::string text;
+    std::vector<parakeet_token_data> result_tokens;
+    result_tokens.reserve(tokens_after - tokens_before);
+
+    for (size_t i = tokens_before; i < tokens_after; ++i) {
+        const auto token_id = state->decoded_tokens[i];
+        const char * token_str = parakeet_token_to_str(ctx, token_id);
+        if (token_str) {
+            const bool is_first_piece = text.empty();
+            text += sentencepiece_piece_to_text(token_str, is_first_piece);
+        }
+        result_tokens.push_back(state->decoded_token_data[i]);
+    }
+
+    refine_timestamps_tdt(ctx->vocab, result_tokens);
+
+    if (!text.empty()) {
+        parakeet_segment segment;
+        segment.t0 = mel_offset;
+        segment.t1 = result_tokens.back().t1;
+        segment.text = std::move(text);
+        segment.tokens = std::move(result_tokens);
+        state->result_all.push_back(std::move(segment));
+
+        if (params.new_segment_callback) {
+            params.new_segment_callback(ctx, state, 1, params.new_segment_callback_user_data);
+        }
+    }
+
+    return 0;
 }
 
 int parakeet_full_with_state(
@@ -3595,85 +3666,48 @@ int parakeet_full_with_state(
     }
 
     const int n_mel_total = state->mel.n_len;
-    const int n_audio_ctx = ctx->model.hparams.n_audio_ctx;
-
-    if (n_mel_total <= n_audio_ctx) {
-        if (params.progress_callback) {
-            params.progress_callback(ctx, state, 0, params.progress_callback_user_data);
-        }
-        return parakeet_chunk_with_state(ctx, state, params);
+    int chunk_size = params.audio_ctx > 0 ? params.audio_ctx : ctx->model.hparams.n_audio_ctx;
+    if (chunk_size <= 0) {
+        PARAKEET_LOG_ERROR("%s: invalid audio context size %d\n", __func__, chunk_size);
+        return -6;
     }
 
-    PARAKEET_LOG_DEBUG("%s: audio too long (%d mel > n_audio_ctx=%d), using dynamic encoder graph\n",
-                       __func__, n_mel_total, n_audio_ctx);
-
-    if (params.encoder_begin_callback) {
-        if (!params.encoder_begin_callback(ctx, state, params.encoder_begin_callback_user_data)) {
-            PARAKEET_LOG_ERROR("%s: encoder_begin_callback returned false\n", __func__);
+    if (n_mel_total > chunk_size) {
+        const int subsampling_factor = ctx->model.hparams.subsampling_factor;
+        const int aligned_chunk_size = chunk_size / subsampling_factor * subsampling_factor;
+        if (aligned_chunk_size <= 0) {
+            PARAKEET_LOG_ERROR("%s: audio context size %d is smaller than subsampling factor %d\n",
+                               __func__, chunk_size, subsampling_factor);
             return -6;
         }
+        if (aligned_chunk_size != chunk_size) {
+            PARAKEET_LOG_WARN("%s: aligning audio context size from %d to %d mel frames\n",
+                              __func__, chunk_size, aligned_chunk_size);
+            chunk_size = aligned_chunk_size;
+        }
     }
 
-    if (params.progress_callback) {
-        params.progress_callback(ctx, state, 0, params.progress_callback_user_data);
-    }
+    PARAKEET_LOG_DEBUG("%s: processing %d mel frames in chunks of at most %d\n",
+                       __func__, n_mel_total, chunk_size);
 
-    if (!parakeet_ensure_encode_sched(*ctx, *state, n_mel_total)) {
-        PARAKEET_LOG_ERROR("%s: failed to allocate dynamic encoder graph for %d mel frames\n",
-                __func__, n_mel_total);
-        return -6;
-    }
+    for (int mel_offset = 0; mel_offset < n_mel_total; mel_offset += chunk_size) {
+        const int n_chunk = std::min(chunk_size, n_mel_total - mel_offset);
 
-    state->n_audio_ctx = n_mel_total;
+        if (params.progress_callback) {
+            params.progress_callback(ctx, state, 100 * mel_offset / n_mel_total,
+                                     params.progress_callback_user_data);
+        }
 
-    if (!parakeet_encode_internal(*ctx, *state, 0, params.n_threads,
-                                  params.abort_callback, params.abort_callback_user_data)) {
-        PARAKEET_LOG_ERROR("%s: failed to encode\n", __func__);
-        return -6;
+        const bool is_first_chunk = mel_offset == 0;
+        const int ret = parakeet_process_chunk(
+                ctx, state, params, mel_offset, n_chunk, is_first_chunk, is_first_chunk);
+        if (ret != 0) {
+            return ret;
+        }
     }
 
     if (params.progress_callback) {
         params.progress_callback(ctx, state, 100, params.progress_callback_user_data);
-    }
-
-    const size_t tokens_before = state->decoded_tokens.size();
-
-    if (!parakeet_decode(*ctx, *state, state->batch, params.n_threads, &params)) {
-        PARAKEET_LOG_ERROR("%s: failed to decode\n", __func__);
-        return -7;
-    }
-
-    const size_t tokens_after    = state->decoded_tokens.size();
-    const size_t new_token_count = tokens_after - tokens_before;
-
-    if (new_token_count > 0) {
-        std::string text;
-        std::vector<parakeet_token_data> result_tokens;
-
-        for (size_t i = tokens_before; i < tokens_after; i++) {
-            const auto token_id  = state->decoded_tokens[i];
-            const char * tok_str = parakeet_token_to_str(ctx, token_id);
-            if (tok_str) {
-                const bool is_first = (tokens_before == 0) && text.empty();
-                text += sentencepiece_piece_to_text(tok_str, is_first);
-            }
-            result_tokens.push_back(state->decoded_token_data[i]);
-        }
-
-        refine_timestamps_tdt(ctx->vocab, result_tokens);
-
-        if (!text.empty()) {
-            parakeet_segment seg;
-            seg.t0     = 0;
-            seg.t1     = state->n_frames;
-            seg.text   = text;
-            seg.tokens = result_tokens;
-            state->result_all.push_back(std::move(seg));
-
-            if (params.new_segment_callback) {
-                params.new_segment_callback(ctx, state, 1, params.new_segment_callback_user_data);
-            }
-        }
     }
 
     return 0;
@@ -3711,71 +3745,7 @@ int parakeet_chunk(
         params.audio_ctx = std::min(total_len, model_max_ctx);
         PARAKEET_LOG_DEBUG("Processing audio: total_frames=%d, chunk_size=%d\n", total_len, params.audio_ctx);
     }
-    state->n_audio_ctx = params.audio_ctx;
-
-    const int n_frames = parakeet_n_len_from_state(state);
-
-    if (!parakeet_ensure_encode_sched(*ctx, *state, state->n_audio_ctx)) {
-        PARAKEET_LOG_ERROR("%s: failed to allocate encoder graph for %d mel frames\n",
-                __func__, state->n_audio_ctx);
-        return -6;
-    }
-
-    if (params.encoder_begin_callback) {
-        if (!params.encoder_begin_callback(ctx, state, params.encoder_begin_callback_user_data)) {
-            PARAKEET_LOG_ERROR("%s: encoder_begin_callback returned false - aborting\n", __func__);
-            return -6;
-        }
-    }
-    if (!parakeet_encode_internal(*ctx, *state, 0, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
-        PARAKEET_LOG_ERROR("%s: failed to encode\n", __func__);
-        return -6;
-    }
-
-    const size_t tokens_before = state->decoded_tokens.size();
-
-    if (!parakeet_decode(*ctx, *state, state->batch, params.n_threads, &params)) {
-        PARAKEET_LOG_ERROR("%s: failed to decode\n", __func__);
-        return -7;
-    }
-
-    const size_t tokens_after = state->decoded_tokens.size();
-    const size_t new_token_count = tokens_after - tokens_before;
-
-    if (new_token_count > 0) {
-        std::string text;
-        std::vector<parakeet_token_data> result_tokens;
-
-        for (size_t i = tokens_before; i < tokens_after; i++) {
-            const auto token_id = state->decoded_tokens[i];
-            const char * token_str = parakeet_token_to_str(ctx, token_id);
-            if (token_str) {
-                const bool is_first_piece = (tokens_before == 0) && text.empty();
-                text += sentencepiece_piece_to_text(token_str, is_first_piece);
-            }
-
-            // Use the stored token data from parakeet_decode
-            result_tokens.push_back(state->decoded_token_data[i]);
-        }
-
-        refine_timestamps_tdt(ctx->vocab, result_tokens);
-
-        if (!text.empty()) {
-            parakeet_segment segment;
-            segment.t0 = 0; // Caller tracks timing
-            segment.t1 = n_frames;
-            segment.text = text;
-            segment.tokens = result_tokens;
-
-            state->result_all.push_back(std::move(segment));
-
-            if (params.new_segment_callback) {
-                params.new_segment_callback(ctx, state, 1, params.new_segment_callback_user_data);
-            }
-        }
-    }
-
-    return 0;
+    return parakeet_process_chunk(ctx, state, params, 0, params.audio_ctx, true, true);
 }
 
 int parakeet_full_n_segments_from_state(struct parakeet_state * state) {
